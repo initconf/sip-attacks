@@ -1,104 +1,91 @@
+## Detects SIP password guessing and scanning: counts, per client, the
+## requests that are refused (401, 403, 487, 503) and raises
+## SIP::Code_401_403 when a client reaches SIP::SIP_401_403_threshold.
+##
+## On a cluster every worker sends what it sees for a client to one proxy,
+## chosen by the client's address (Cluster::publish_hrw). The proxy counts
+## and raises the notice, then tells the workers that the client is known,
+## so that they stop sending.
 
-module SIP; 
+@load base/frameworks/notice
+@load base/frameworks/cluster
+@load base/protocols/sip
+@load base/utils/site
 
-export 
+module SIP;
+
+export
 {
 
-	global sip_scanners: table[addr] of count &redef &write_expire=30 mins &default=0 ; 
-	
+	## Client -> score. A client with a score of SIP_401_403_threshold or
+	## more is a known scanner. On a cluster the proxies hold the counts;
+	## on workers the table only lists known scanners.
+	global sip_scanners: table[addr] of count &redef &write_expire=30 mins &default=0 ;
+
 	redef enum Notice::Type += {
-                SIP_403_Forbidden, 
-                SIP_401_Unauthorized, 
-		Code_401_403, 
+		## Not raised.
+                SIP_403_Forbidden,
+		## Not raised.
+                SIP_401_Unauthorized,
+		## A client had SIP_401_403_threshold requests refused.
+		Code_401_403,
                 };
 
 
-	global sip_block_codes: set[count] = { 403, 401, 487, 503 } ; 
-	global sip_block_reason: pattern = /Forbidden|Unauthorized|Request Terminated|Temporarily Unavailable/ ; 
+	global sip_block_codes: set[count] = { 403, 401, 487, 503 } ;
+	global sip_block_reason: pattern = /Forbidden|Unauthorized|Request Terminated|Temporarily Unavailable/ ;
 
+	## Sent to the workers: this client is a known scanner.
 	global SIP::m_w_add_sip_scanner: event(ip: addr);
+	## Sent to the node that counts: a request of this client was refused.
 	global SIP::w_m_new_sip_scanner: event(cid: conn_id);
-	global sip_401_403: function(cid:conn_id); 
+	global sip_401_403: function(cid:conn_id);
 
-	global SIP_401_403_threshold = 10 ; 
+	## Refused requests after which a client is reported.
+	global SIP_401_403_threshold = 10 &redef ;
 
+	## The counts are kept by a proxy on a cluster and by the single process otherwise.
+	global is_authoritative: function(): bool;
 }
 
-function log_reporter(msg: string, debug: count)
+function is_authoritative(): bool
 {
-
-
-
-	if (debug == 0) 
-	{ 
-	
-	if (! Cluster::is_enabled() )
-		print fmt ("%s", msg); 
-	event reporter_info(current_time(), msg, peer_description);
-	} 
+	return ! Cluster::is_enabled() || Cluster::local_node_type() == Cluster::PROXY;
 }
-
-#@if ( Cluster::is_enabled() )
-#@load base/frameworks/cluster
-#redef Cluster::manager2worker_events += /SIP::m_w_add_sip_scanner/; 
-#redef Cluster::worker2manager_events += /SIP::w_m_new_sip_scanner/ ; 
-#@endif
-
-@if ( Cluster::is_enabled() )
-
-@if ( Cluster::local_node_type() == Cluster::MANAGER )
-event zeek_init()
-        {
-        Broker::auto_publish(Cluster::worker_topic, SIP::m_w_add_sip_scanner) ; 
-        }
-@else
-event zeek_init()
-        {
-        Broker::auto_publish(Cluster::manager_topic, SIP::w_m_new_sip_scanner) ; 
-        }
-@endif
-
-@endif
-
-
 
 ### runs on workers to update the sip_scanners table
 ### so that we don't have to process already flagged scanners
 
-@if (( Cluster::is_enabled() && Cluster::local_node_type() != Cluster::MANAGER )|| ! Cluster::is_enabled() )
 event SIP::m_w_add_sip_scanner(ip: addr)
-{ 
-	log_reporter(fmt("m_w_add_sip_scanner: %s", ip),0); 
+{
+	if ( ! Cluster::is_enabled() || Cluster::local_node_type() != Cluster::WORKER )
+		return;
 
 	if (ip !in sip_scanners)
-		sip_scanners[ip] += SIP_401_403_threshold ; 
-} 
-@endif 
+		sip_scanners[ip] += SIP_401_403_threshold ;
+}
 
-
-@if (( Cluster::is_enabled() && Cluster::local_node_type() == Cluster::MANAGER )|| ! Cluster::is_enabled() )
 event SIP::w_m_new_sip_scanner(cid: conn_id)
 {
-	log_reporter(fmt("w_m_new_sip_scanner: %s", cid),0); 
-	sip_401_403(cid); 
-} 
-@endif 
+	if ( ! is_authoritative() )
+		return;
+
+	sip_401_403(cid);
+}
 
 function sip_401_403 (cid: conn_id)
 {
-
-	log_reporter(fmt("function: sip_401_403: %s", cid),0); 
-	local src = cid$orig_h ; 
+	local src = cid$orig_h ;
 
 	# to avoid actions on spoofing  (for now) - since zeek reverses
-	# directionality - 
-	
+	# directionality -
+
 	if (src in Site::local_nets)
-		return ; 
+		return ;
 
 
 	if (src in sip_scanners && |sip_scanners[src]| >=SIP_401_403_threshold)
-		return ; 
+		return ;
 
 	if (src !in sip_scanners)
        		sip_scanners[src] += 0  ;
@@ -110,35 +97,25 @@ function sip_401_403 (cid: conn_id)
 		NOTICE([$note=SIP::Code_401_403,
                		$id=cid,
 			$msg=fmt("SIP bruteforce: 401-403 Forbidden")]);
-                       	#$suppress_for=6hrs,
-                       	#$identifier=cat(cid$orig_h)]);
 
-@if ( Cluster::is_enabled() && Cluster::local_node_type() == Cluster::MANAGER )
-	event SIP::m_w_add_sip_scanner(cid$orig_h);
-@endif 
+		# No-op without a cluster.
+		Cluster::publish(Cluster::worker_topic, SIP::m_w_add_sip_scanner, cid$orig_h);
         }
 
-} 
+}
 
 event sip_reply (c: connection , version: string , code: count , reason: string )
-{ 
+{
+	local src=c$id$orig_h ;
 
-	#print fmt ("%s", sip_scanners) ; 
-	#print fmt ("sip_reply: version: %s, code: %s, reason : %s", version, code, reason ); 
+	if (src in sip_scanners && |sip_scanners[src]| >= SIP_401_403_threshold )
+		return ;
 
-	local src=c$id$orig_h ; 
+	if (code in sip_block_codes && sip_block_reason in reason )
+	{
+		# No-op without a cluster; the local event drives the standalone case.
+		Cluster::publish_hrw(Cluster::proxy_pool, src, SIP::w_m_new_sip_scanner, c$id);
+		event SIP::w_m_new_sip_scanner(c$id);
+	}
 
-	#if (src in sip_scanners)
-	if (src in sip_scanners && |sip_scanners[src]| > SIP_401_403_threshold )
-		return ; 
-	
-	if (code in sip_block_codes && sip_block_reason in reason ) 
-	{ 
-	@if ( Cluster::is_enabled() && Cluster::local_node_type() != Cluster::MANAGER )
-                event SIP::w_m_new_sip_scanner(c$id);
-        @else
-                sip_401_403(c$id);
-        @endif
-	} 
-
-} 
+}

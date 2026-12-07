@@ -1,3 +1,8 @@
+## Optional policy, not loaded by default: drop the sources of this package's notices.
+
+@load policy/frameworks/notice/actions/drop
+@load ./sip-user-agents.zeek
+
 hook Notice::policy(n: Notice::Info)
 {
   if ( n$note == SIP::BadUserAgent)

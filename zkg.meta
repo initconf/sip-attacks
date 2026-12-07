@@ -1,6 +1,13 @@
 [package]
-description=sip-attacks
+summary = Detects SIP scanning and password guessing: repeatedly refused requests, and scanners that name themselves.
+description =
+    Raises SIP::Code_401_403 when a client has had a threshold of SIP
+    requests refused (401, 403, 487, 503), and SIP::BadUserAgent for
+    sipvicious-style scanner names in From, To or User-Agent. Counting is
+    done on a proxy on a cluster. An optional policy adds a drop action.
+credits = Aashish Sharma
 script_dir = scripts
-version = 0.1 
-tags = sip, voip 
-test_command = ( cd tests && btest -d )
+tags = sip, voip, bruteforce, scan, sipvicious, notice, cluster
+depends =
+    zeek >=8.1.0
+test_command = cd tests && btest -d
